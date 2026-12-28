@@ -19,7 +19,8 @@ use serde_json::{Map, Value, json};
 use crate::error::SRCError;
 use crate::schema_registry_common::{
     RawError, RawRegisteredSchema, RegisteredReference, RegisteredSchema, SchemaType,
-    SrAuthorization, SrCall, SubjectNameStrategy, SuppliedReference, SuppliedSchema, url_for_call,
+    SrAuthorization, SrCall, SubjectNameStrategy, SuppliedReference, SuppliedSchema,
+    escape_subject, url_for_call,
 };
 
 /// The http client used to perform the calls, either a plain reqwest client, or, when the
@@ -833,7 +834,7 @@ async fn perform_single_versions_call(
     authentication: &SrAuthorization,
     subject: &String,
 ) -> Result<Vec<u32>, SRCError> {
-    let url = format!("{}/subjects/{}/versions", base_url, subject);
+    let url = format!("{}/subjects/{}/versions", base_url, escape_subject(subject));
     let builder = client.get(url);
     let successful_response = send_with_auth(builder, authentication).await?;
     successful_response
@@ -854,7 +855,11 @@ async fn perform_single_compatibility_call(
     subject: &String,
     body: &String,
 ) -> Result<CompatibilityResponse, SRCError> {
-    let url = format!("{}/compatibility/subjects/{}/versions", base_url, subject);
+    let url = format!(
+        "{}/compatibility/subjects/{}/versions",
+        base_url,
+        escape_subject(subject)
+    );
     let builder = client
         .post(url)
         .body(String::from(body))
@@ -978,8 +983,9 @@ mod tests {
     use std::time::Duration;
 
     use crate::async_impl::schema_registry::{
-        SrSettings, get_schema_by_guid, get_schema_by_id, get_schema_by_id_and_type,
-        get_schema_by_subject_and_version, post_schema,
+        SrSettings, get_all_versions, get_schema_by_guid, get_schema_by_id,
+        get_schema_by_id_and_type, get_schema_by_subject_and_version, is_compatible_schema,
+        post_schema,
     };
     use crate::schema_registry_common::{
         Metadata, RawRegisteredSchema, RegisteredReference, RegisteredSchema, SchemaType,
@@ -1310,6 +1316,32 @@ mod tests {
                 .await
                 .expect("convert to registered");
         assert_eq!(reg, expected_registered_schema);
+    }
+
+    #[tokio::test]
+    async fn subject_with_slash_is_escaped_in_every_call() {
+        let mut server = Server::new_async().await;
+        let sr_settings = SrSettings::new_builder(server.url())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let _m = server
+            .mock("GET", "/subjects/a%2Fb.proto/versions")
+            .with_status(200)
+            .with_body("[1,2]")
+            .create();
+        let _m = server
+            .mock("POST", "/compatibility/subjects/a%2Fb.proto/versions")
+            .with_status(200)
+            .with_body(r#"{"is_compatible":true}"#)
+            .create();
+
+        let subject = String::from("a/b.proto");
+        let versions = get_all_versions(&sr_settings, subject.clone()).await;
+        assert_eq!(versions, Ok(vec![1, 2]));
+        let schema = SuppliedSchema::new(None, SchemaType::Protobuf, "syntax = \"proto3\";".into());
+        let compatible = is_compatible_schema(&sr_settings, subject, schema).await;
+        assert_eq!(compatible, Ok(true));
     }
 
     #[tokio::test]

@@ -286,6 +286,11 @@ pub enum SrCall<'a> {
     PostForVersion(&'a str, &'a str),
 }
 
+/// The subject as used in the path of an url, with escape sequences instead of slashes.
+pub(crate) fn escape_subject(subject: &str) -> String {
+    subject.replace('/', "%2F")
+}
+
 pub(crate) fn url_for_call(call: &SrCall<'_>, base_url: &str) -> String {
     match call {
         SrCall::GetById(id) => format!("{}/schemas/ids/{}?deleted=true", base_url, id),
@@ -294,36 +299,28 @@ pub(crate) fn url_for_call(call: &SrCall<'_>, base_url: &str) -> String {
         // subject/version it was registered under has since been soft-deleted.
         SrCall::GetByGuid(guid) => format!("{}/schemas/guids/{}?deleted=true", base_url, guid),
         SrCall::GetLatest(subject) => {
-            // Use escape sequences instead of slashes in the subject
             format!(
                 "{}/subjects/{}/versions/latest",
                 base_url,
-                subject.replace("/", "%2F")
+                escape_subject(subject)
             )
         }
         SrCall::GetBySubjectAndVersion(subject, version) => {
-            // Use escape sequences instead of slashes in the subject
             format!(
                 "{}/subjects/{}/versions/{}",
                 base_url,
-                subject.replace("/", "%2F"),
+                escape_subject(subject),
                 version
             )
         }
         SrCall::PostNew(subject, _) => {
-            // Use escape sequences instead of slashes in the subject
-            format!(
-                "{}/subjects/{}/versions",
-                base_url,
-                subject.replace("/", "%2F")
-            )
+            format!("{}/subjects/{}/versions", base_url, escape_subject(subject))
         }
         SrCall::PostForVersion(subject, _) => {
-            // Use escape sequences instead of slashes in the subject
             format!(
                 "{}/subjects/{}?deleted=false",
                 base_url,
-                subject.replace("/", "%2F")
+                escape_subject(subject)
             )
         }
     }
