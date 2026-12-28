@@ -89,6 +89,13 @@ impl SRCError {
             source: Some(Arc::from(source)),
         }
     }
+    /// Adds context to an error from this crate, like which reference it's about. Whether it's
+    /// retriable is taken over, so a transient failure isn't turned into a permanent, cached one.
+    /// The error `cause` is kept as the [`Error::source`] of the new error.
+    pub(crate) fn with_context(cause: SRCError, error: &str) -> SRCError {
+        let retriable = cause.retriable;
+        SRCError::with_source(error, cause.into(), retriable)
+    }
     pub fn non_retryable_without_cause(error: &str) -> SRCError {
         SRCError::new(error, None, false)
     }
@@ -132,6 +139,20 @@ mod tests {
         let io = source.downcast_ref::<std::io::Error>().unwrap();
         assert_eq!(io.kind(), std::io::ErrorKind::TimedOut);
         assert_eq!(err, cloned);
+    }
+
+    #[test]
+    fn with_context_takes_over_retriable() {
+        let err = SRCError::with_context(SRCError::new("timed out", None, true), "reference a");
+        assert_eq!(err.error, "reference a");
+        assert!(err.retriable);
+        let source = err.source().expect("source should be kept");
+        assert_eq!(
+            source.downcast_ref::<SRCError>().unwrap().error,
+            "timed out"
+        );
+        let err = SRCError::with_context(SRCError::new("not found", None, false), "reference a");
+        assert!(!err.retriable);
     }
 
     #[test]

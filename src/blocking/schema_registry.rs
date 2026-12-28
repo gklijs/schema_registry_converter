@@ -381,10 +381,7 @@ pub fn post_schema(
     {
         Ok(v) => v,
         Err(e) => {
-            return Err(SRCError::non_retryable_with_cause(
-                e,
-                "Error posting a reference",
-            ));
+            return Err(SRCError::with_context(e, "Error posting a reference"));
         }
     };
     let body = get_body(
@@ -488,10 +485,7 @@ fn post_reference(
     {
         Ok(v) => v,
         Err(e) => {
-            return Err(SRCError::non_retryable_with_cause(
-                e,
-                "Error posting a reference",
-            ));
+            return Err(SRCError::with_context(e, "Error posting a reference"));
         }
     };
     let body = get_body(
@@ -787,7 +781,7 @@ mod tests {
     };
     use crate::schema_registry_common::{
         Metadata, RawRegisteredSchema, RegisteredReference, RegisteredSchema, SchemaType,
-        SuppliedSchema,
+        SuppliedReference, SuppliedSchema,
     };
 
     #[test]
@@ -1040,6 +1034,34 @@ mod tests {
         let reg = crate::blocking::schema_registry::raw_to_registered_schema(parsed.clone(), None)
             .expect("convert to registered");
         assert_eq!(reg, expected_registered_schema);
+    }
+
+    #[test]
+    fn post_schema_keeps_retriable_of_a_reference_error() {
+        let mut server = mockito::Server::new();
+        let sr_settings = SrSettings::new_builder(server.url())
+            .no_proxy()
+            .build()
+            .unwrap();
+
+        for (status, retriable) in [(503, true), (422, false)] {
+            let _m = server
+                .mock("POST", "/subjects/inner/versions")
+                .with_status(status)
+                .with_header("content-type", "application/vnd.schemaregistry.v1+json")
+                .with_body(r#"{"error_code":1,"message":"some error"}"#)
+                .create();
+            // nested, so the error passes both places where a reference is posted
+            let inner = SuppliedReference::new("inner".into(), "inner".into(), "{}".into());
+            let middle = SuppliedReference::new("middle".into(), "middle".into(), "{}".into())
+                .with_references(vec![inner]);
+            let schema = SuppliedSchema::new(None, SchemaType::Json, "{}".into())
+                .with_references(vec![middle]);
+
+            let err = post_schema(&sr_settings, "outer-value".to_string(), schema).unwrap_err();
+            assert_eq!(err.error, "Error posting a reference");
+            assert_eq!(err.retriable, retriable, "status {}: {:?}", status, err);
+        }
     }
 
     #[test]
