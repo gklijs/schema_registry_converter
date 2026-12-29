@@ -12,3 +12,11 @@ updates:
         - dependency-name: "semver"
         - dependency-name: "crates-io"
     rebase-strategy: "disabled"
+  # GitHub Actions versions, checked monthly, in one grouped pull request.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      github-actions:
+        patterns: ["*"]
