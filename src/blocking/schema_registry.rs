@@ -7,7 +7,7 @@ use std::time::Duration;
 use dashmap::DashMap;
 use reqwest::blocking::{Client, ClientBuilder, RequestBuilder, Response};
 use reqwest::header;
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -177,7 +177,13 @@ impl SrSettingsBuilder {
                         ));
                     }
                 };
-                header_map.insert(header_name, entry.value().parse().unwrap());
+                let header_value = HeaderValue::from_str(entry.value()).map_err(|e| {
+                    SRCError::non_retryable_with_cause(
+                        e,
+                        &format!("invalid value for header {}", entry.key()),
+                    )
+                })?;
+                header_map.insert(header_name, header_value);
             }
             builder = builder.default_headers(header_map);
         }
@@ -1066,6 +1072,17 @@ mod tests {
         let schema = SuppliedSchema::new(None, SchemaType::Protobuf, "syntax = \"proto3\";".into());
         let compatible = is_compatible_schema(&sr_settings, subject, schema);
         assert_eq!(compatible, Ok(true));
+    }
+
+    #[test]
+    fn invalid_header_value_gives_error() {
+        // like a token read from a file, including the newline at the end
+        let err = SrSettings::new_builder(String::from("http://127.0.0.1:1234"))
+            .add_header("X-Token", "secret\n")
+            .build()
+            .unwrap_err();
+        assert_eq!(err.error, "invalid value for header X-Token");
+        assert!(!err.retriable);
     }
 
     #[test]

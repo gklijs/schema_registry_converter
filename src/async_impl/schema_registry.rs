@@ -8,7 +8,7 @@ use std::time::Duration;
 use dashmap::DashMap;
 use futures::future::{BoxFuture, FutureExt};
 use futures::stream::{self, StreamExt};
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
 use reqwest::{Client, ClientBuilder};
 use reqwest::{RequestBuilder, Response, header};
 #[cfg(feature = "middleware")]
@@ -318,7 +318,13 @@ impl SrSettingsBuilder {
                         ));
                     }
                 };
-                header_map.insert(header_name, ref_multi.value().parse().unwrap());
+                let header_value = HeaderValue::from_str(ref_multi.value()).map_err(|e| {
+                    SRCError::non_retryable_with_cause(
+                        e,
+                        &format!("invalid value for header {}", ref_multi.key()),
+                    )
+                })?;
+                header_map.insert(header_name, header_value);
             }
             builder = builder.default_headers(header_map);
         }
@@ -1310,6 +1316,17 @@ mod tests {
                 .await
                 .expect("convert to registered");
         assert_eq!(reg, expected_registered_schema);
+    }
+
+    #[test]
+    fn invalid_header_value_gives_error() {
+        // like a token read from a file, including the newline at the end
+        let err = SrSettings::new_builder(String::from("http://127.0.0.1:1234"))
+            .add_header("X-Token", "secret\n")
+            .build()
+            .unwrap_err();
+        assert_eq!(err.error, "invalid value for header X-Token");
+        assert!(!err.retriable);
     }
 
     #[tokio::test]
