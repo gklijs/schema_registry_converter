@@ -939,7 +939,7 @@ fn add_references<'a>(
             let registered_schema = match get_referenced_schema(sr_settings, r).await {
                 Ok(v) => v,
                 Err(e) => {
-                    return Err(SRCError::non_retryable_with_cause(
+                    return Err(SRCError::with_context(
                         e,
                         &format!("problem with reference {:?}", r),
                     ));
@@ -1416,6 +1416,47 @@ mod tests {
             heartbeat,
             Value::Record(vec![("beat".to_string(), Value::Long(3))])
         )
+    }
+
+    #[tokio::test]
+    async fn test_decoder_retriable_reference_error_is_not_cached() {
+        // The same as above, but with the transient failure on fetching a referenced schema.
+        let mut server = Server::new_async().await;
+        let sr_settings = SrSettings::new_builder(server.url())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let decoder = AvroDecoder::new(sr_settings);
+        let bytes = [0, 0, 0, 0, 9, 6];
+
+        let _m = server
+            .mock("GET", "/schemas/ids/9?deleted=true")
+            .with_status(200)
+            .with_header("content-type", "application/vnd.schemaregistry.v1+json")
+            .with_body(r#"{"schema":"{\"type\":\"record\",\"name\":\"Outer\",\"namespace\":\"a\",\"fields\":[{\"name\":\"inner\",\"type\":\".a.Inner\"}]}","references":[{"name":"a.Inner","subject":"a.Inner","version":1}]}"#)
+            .create();
+        let _m = server
+            .mock("GET", "/subjects/a.Inner/versions/1")
+            .with_status(503)
+            .with_header("content-type", "application/vnd.schemaregistry.v1+json")
+            .with_body(r#"{"error_code":50302,"message":"Leader not known"}"#)
+            .create();
+
+        let err = decoder.decode(Some(&bytes)).await.unwrap_err();
+        assert!(err.error.starts_with("problem with reference"));
+        assert!(err.retriable, "expected a retriable error, got {:?}", err);
+        assert!(!err.cached, "should not be cached, got {:?}", err);
+
+        let _m = server
+            .mock("GET", "/subjects/a.Inner/versions/1")
+            .with_status(200)
+            .with_header("content-type", "application/vnd.schemaregistry.v1+json")
+            .with_body(r#"{"subject":"a.Inner","version":1,"id":8,"schema":"{\"type\":\"record\",\"name\":\"Inner\",\"namespace\":\"a\",\"fields\":[{\"name\":\"beat\",\"type\":\"long\"}]}"}"#)
+            .create();
+
+        let value = decoder.decode(Some(&bytes)).await.unwrap().value;
+        let inner = Value::Record(vec![("beat".to_string(), Value::Long(3))]);
+        assert_eq!(value, Value::Record(vec![("inner".to_string(), inner)]))
     }
 
     #[test]
