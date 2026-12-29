@@ -120,76 +120,98 @@ pub struct DecodeResultWithSchema {
     pub schema: Arc<AvroSchema>,
 }
 
-fn might_replace(
-    val: value::Value,
-    child: &value::Value,
-    replace_values: &DashMap<String, String>,
-) -> value::Value {
-    match val {
-        value::Value::Object(v) => replace_in_map(v, child, replace_values),
-        value::Value::Array(v) => replace_in_array(&v, child, replace_values),
-        value::Value::String(s) if replace_values.contains_key(&*s) => child.clone(),
-        p => p,
+/// The namespace of the named type `name`, defined by `schema`. In a name with dots everything
+/// before the last one is the namespace, and the `namespace` attribute is ignored.
+fn get_namespace<'a>(
+    name: &'a str,
+    schema: &'a Map<String, value::Value>,
+    enclosing: Option<&'a str>,
+) -> Option<&'a str> {
+    match (name.rsplit_once('.'), schema.get("namespace")) {
+        (Some((namespace, _)), _) => Some(namespace),
+        (None, Some(namespace)) => namespace.as_str(),
+        (None, None) => enclosing,
+    }
+    .filter(|n| !n.is_empty())
+}
+
+/// Puts the definition of a referenced schema at the first place that uses it. Avro allows a name
+/// to be defined only once, so everything after that refers to it by its full name.
+struct ReferenceReplacer {
+    child: value::Value,
+    full_name: String,
+    defined: bool,
+}
+
+impl ReferenceReplacer {
+    fn is_child(&self, name: &str, namespace: Option<&str>) -> bool {
+        // Avro doesn't have names with a leading dot, but this crate has always accepted them.
+        name.strip_prefix('.').unwrap_or(name) == self.full_name
+            || namespace.is_some_and(|n| format!("{n}.{name}") == self.full_name)
+    }
+
+    fn replace(&mut self, schema: &mut value::Value, namespace: Option<&str>) {
+        match schema {
+            value::Value::String(name) if self.is_child(name, namespace) => {
+                *schema = if self.defined {
+                    value::Value::String(self.full_name.clone())
+                } else {
+                    self.child.clone()
+                };
+                self.defined = true;
+            }
+            value::Value::Array(schemas) => {
+                for s in schemas {
+                    self.replace(s, namespace);
+                }
+            }
+            value::Value::Object(map) => {
+                let mut namespace = namespace.map(String::from);
+                // A field has a name too, but that isn't the name of a type.
+                let is_named_type = matches!(
+                    map.get("type").and_then(value::Value::as_str),
+                    Some("record" | "error" | "enum" | "fixed")
+                );
+                if let (true, Some(name)) = (
+                    is_named_type,
+                    map.get("name").and_then(value::Value::as_str),
+                ) {
+                    namespace = get_namespace(name, map, namespace.as_deref()).map(String::from);
+                    if self.is_child(name, namespace.as_deref()) {
+                        if self.defined {
+                            *schema = value::Value::String(self.full_name.clone());
+                        }
+                        self.defined = true;
+                        return;
+                    }
+                }
+                for key in ["type", "items", "values", "fields"] {
+                    if let Some(s) = map.get_mut(key) {
+                        self.replace(s, namespace.as_deref());
+                    }
+                }
+            }
+            _ => (),
+        }
     }
 }
 
-fn replace_in_array(
-    parent_array: &[value::Value],
-    child: &value::Value,
-    replace_values: &DashMap<String, String>,
-) -> value::Value {
-    value::Value::Array(
-        parent_array
-            .iter()
-            .map(|v| might_replace(v.clone(), child, replace_values))
-            .collect(),
-    )
-}
-
-fn replace_in_map(
-    parent_map: Map<String, value::Value>,
-    child: &value::Value,
-    replace_values: &DashMap<String, String>,
-) -> value::Value {
-    value::Value::Object(
-        parent_map
-            .iter()
-            .map(|e| {
-                (
-                    e.0.clone(),
-                    might_replace(e.1.clone(), child, replace_values),
-                )
-            })
-            .collect(),
-    )
-}
-
-pub(crate) fn replace_reference(parent: value::Value, child: value::Value) -> value::Value {
-    let (name, namespace) = match &child {
-        value::Value::Object(v) => (v["name"].as_str(), v["namespace"].as_str()),
-        _ => return parent,
-    };
-    let replace_values: DashMap<String, String> = DashMap::new();
-    match name {
-        Some(v) => match namespace {
-            Some(u) => {
-                let key = format!(".{}.{}", u, v);
-                replace_values.insert(key.clone(), key);
-                if parent["namespace"].as_str() == namespace {
-                    replace_values.insert(String::from(v), String::from(v));
-                }
-            }
-            None => {
-                replace_values.insert(String::from(v), String::from(v));
-            }
+pub(crate) fn replace_reference(mut parent: value::Value, child: value::Value) -> value::Value {
+    let full_name = match child.get("name").and_then(value::Value::as_str) {
+        Some(name) if name.contains('.') => name.to_string(),
+        Some(name) => match child.get("namespace").and_then(value::Value::as_str) {
+            Some(namespace) if !namespace.is_empty() => format!("{namespace}.{name}"),
+            _ => name.to_string(),
         },
         None => return parent,
     };
-    match parent {
-        value::Value::Object(v) => replace_in_map(v, &child, &replace_values),
-        value::Value::Array(v) => replace_in_array(&v, &child, &replace_values),
-        p => p,
-    }
+    let mut replacer = ReferenceReplacer {
+        child,
+        full_name,
+        defined: false,
+    };
+    replacer.replace(&mut parent, None);
+    parent
 }
 
 /// Encodes `record` using the (cached, resolved) writer schema, without the confluent wire-format
@@ -388,14 +410,143 @@ pub fn get_supplied_schema_for<T: apache_avro::AvroSchema>() -> SuppliedSchema {
 #[cfg(test)]
 mod tests {
     use apache_avro::Schema;
+    use apache_avro::schema::ResolvedSchema;
     use apache_avro::types::Value;
     use dashmap::DashMap;
+    use serde_json::json;
 
     use test_utils::{Atype, ConfirmAccountCreation, Heartbeat};
 
-    use crate::avro_common::{AvroSchema, get_name, get_supplied_schema_for, values_to_bytes};
+    use crate::avro_common::{
+        AvroSchema, get_name, get_supplied_schema_for, replace_reference, values_to_bytes,
+    };
     use crate::error::SRCError;
     use crate::schema_registry_common::SchemaType;
+
+    /// Checks the result is a schema that can be used to encode and decode, which needs every name
+    /// to be known, and defined only once.
+    fn assert_replaced(
+        parent: serde_json::Value,
+        child: serde_json::Value,
+        expected: serde_json::Value,
+    ) {
+        let replaced = replace_reference(parent, child);
+        assert_eq!(expected, replaced);
+        let schema = Schema::parse_str(&replaced.to_string()).unwrap();
+        ResolvedSchema::try_from(&schema).unwrap();
+    }
+
+    fn inner() -> serde_json::Value {
+        json!({"type": "record", "name": "Inner", "namespace": "a", "fields": [{"name": "x", "type": "int"}]})
+    }
+
+    fn outer(namespace: &str, fields: serde_json::Value) -> serde_json::Value {
+        json!({"type": "record", "name": "Outer", "namespace": namespace, "fields": fields})
+    }
+
+    #[test]
+    fn replace_reference_by_every_kind_of_name() {
+        for (namespace, name) in [
+            ("a", "Inner"),
+            ("a", "a.Inner"),
+            ("b", "a.Inner"),
+            ("a", ".a.Inner"),
+            ("b", ".a.Inner"),
+        ] {
+            assert_replaced(
+                outer(namespace, json!([{"name": "i", "type": name}])),
+                inner(),
+                outer(namespace, json!([{"name": "i", "type": inner()}])),
+            );
+        }
+    }
+
+    #[test]
+    fn replace_reference_keeps_the_same_name_in_another_namespace() {
+        let parent = outer("b", json!([{"name": "i", "type": "Inner"}]));
+        assert_eq!(parent, replace_reference(parent.clone(), inner()));
+    }
+
+    #[test]
+    fn replace_reference_uses_the_closest_namespace() {
+        let middle = |inner| json!({"type": "record", "name": "Middle", "namespace": "a", "fields": [{"name": "i", "type": inner}]});
+        assert_replaced(
+            outer("b", json!([{"name": "m", "type": middle(json!("Inner"))}])),
+            inner(),
+            outer("b", json!([{"name": "m", "type": middle(inner())}])),
+        );
+    }
+
+    #[test]
+    fn replace_reference_defines_a_type_once() {
+        assert_replaced(
+            outer(
+                "a",
+                json!([
+                    {"name": "i", "type": "Inner"},
+                    {"name": "j", "type": ["null", ".a.Inner"]},
+                    {"name": "k", "type": {"type": "array", "items": "a.Inner"}},
+                    {"name": "l", "type": {"type": "map", "values": "Inner"}},
+                ]),
+            ),
+            inner(),
+            outer(
+                "a",
+                json!([
+                    {"name": "i", "type": inner()},
+                    {"name": "j", "type": ["null", "a.Inner"]},
+                    {"name": "k", "type": {"type": "array", "items": "a.Inner"}},
+                    {"name": "l", "type": {"type": "map", "values": "a.Inner"}},
+                ]),
+            ),
+        );
+    }
+
+    #[test]
+    fn replace_reference_moves_a_definition_to_the_first_use() {
+        assert_replaced(
+            outer(
+                "a",
+                json!([{"name": "i", "type": "Inner"}, {"name": "j", "type": inner()}]),
+            ),
+            inner(),
+            outer(
+                "a",
+                json!([{"name": "i", "type": inner()}, {"name": "j", "type": "a.Inner"}]),
+            ),
+        );
+        let replaced = outer("a", json!([{"name": "i", "type": inner()}]));
+        assert_replaced(replaced.clone(), inner(), replaced);
+    }
+
+    #[test]
+    fn replace_reference_without_a_namespace_attribute() {
+        let fields = json!([{"name": "x", "type": "int"}]);
+        let short = json!({"type": "record", "name": "Inner", "fields": fields});
+        let full = json!({"type": "record", "name": "a.Inner", "fields": fields});
+        for (child, name) in [(short, "Inner"), (full, "a.Inner")] {
+            assert_replaced(
+                json!({"type": "record", "name": "Outer", "fields": [{"name": "i", "type": name}, {"name": "j", "type": name}]}),
+                child.clone(),
+                json!({"type": "record", "name": "Outer", "fields": [{"name": "i", "type": child}, {"name": "j", "type": name}]}),
+            );
+        }
+    }
+
+    #[test]
+    fn replace_reference_only_replaces_types() {
+        assert_replaced(
+            outer(
+                "a",
+                json!([{"name": "Inner", "type": "Inner"}, {"name": "s", "type": "string", "doc": "a.Inner", "default": "Inner"}]),
+            ),
+            inner(),
+            outer(
+                "a",
+                json!([{"name": "Inner", "type": inner()}, {"name": "s", "type": "string", "doc": "a.Inner", "default": "Inner"}]),
+            ),
+        );
+    }
 
     #[test]
     fn get_supplied_schema_for_matches_derived_schema() {
